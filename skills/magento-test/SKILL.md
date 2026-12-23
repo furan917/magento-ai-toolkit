@@ -258,9 +258,42 @@ $registry->unregister('isSecureArea');
 | `@magentoDataFixture path/to/fixture.php` | Load a fixture before test |
 | `@magentoDbIsolation enabled` | Wrap test in transaction (auto-rollback) |
 | `@magentoAppIsolation enabled` | Reset application state between tests |
-| `@magentoConfigFixture scope/path value` | Set a config value for test |
+| `@magentoConfigFixture [<code>_store\|<code>_website] path value` | Set a config value for the test. No prefix (or `default/path`) = default scope; `default_store`, `current_store`, `base_website` etc. target a store view or website by code |
 | `@magentoAppArea frontend` | Set the application area |
 | `@magentoCache disabled` | Disable cache for test |
+
+### Testing scope-dependent configuration
+
+`@magentoConfigFixture` sets values on the test application's in-memory config (`MutableScopeConfig`). It does not write `core_config_data`, so it is the right tool for "given this config, does my class behave?", and the wrong tool for code that *writes* config, such as a data patch, a CLI command or a migration script. For those:
+
+- Write through `Magento\Framework\App\Config\Storage\WriterInterface` (or run the real patch/command), call `Magento\Framework\App\Config\ReinitableConfigInterface::reinit()`, then assert the effective value through `ScopeConfigInterface::getValue($path, ScopeInterface::SCOPE_STORE, $storeCode)`. Don't assert by selecting from `core_config_data`. A row at the wrong scope still passes a raw select, but the value doesn't take effect.
+- Assert inheritance as well as the written scope. A website-level value should show up on its store views unless they override it. Keep one store view or website that the change must **not** affect as a control.
+- Use synthetic websites, groups and store views in fixtures rather than a production dump. Match by code, not numeric ID, because IDs differ between environments.
+- Test configured `0`, missing (`null`) and malformed values as separate cases before any numeric cast. `(float) null` and `(float) 'abc'` are both `0.0`, which can make "not configured" look like "free" or "disabled".
+
+---
+
+## Validating `di.xml` offline
+
+`setup:di:compile` needs a full installation. To check only that a changed `di.xml` matches Magento's schema (for example in CI or a worktree without a database), validate it with `xmllint`. The DI schema imports other XSDs through `urn:magento:framework:` URNs, so passing `--schema` alone fails with `failed to load external entity "urn:magento:framework:Data/etc/argument/types.xsd"` and `failed to compile`. That is a schema-load error, not a problem in your XML. Map the URN to the framework on disk with an XML catalog:
+
+```xml
+<?xml version="1.0"?>
+<!-- catalog.xml — use absolute paths and keep the trailing slash -->
+<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">
+  <rewriteURI uriStartString="urn:magento:framework:" rewritePrefix="file:///abs/path/vendor/magento/framework/"/>
+  <rewriteSystem systemIdStartString="urn:magento:framework:" rewritePrefix="file:///abs/path/vendor/magento/framework/"/>
+</catalog>
+```
+
+```bash
+XML_CATALOG_FILES=/abs/path/catalog.xml xmllint --nonet --noout \
+  --schema vendor/magento/framework/ObjectManager/etc/config.xsd \
+  app/code/Vendor/Module/etc/di.xml
+# → app/code/Vendor/Module/etc/di.xml validates   (exit 0; schema errors exit 3)
+```
+
+Use the `vendor/magento/framework` that matches the project's locked version. This proves only that the XML is valid against the schema. It does not prove that the referenced classes exist or that DI compiles, so still run `setup:di:compile` before release.
 
 ---
 
@@ -297,6 +330,7 @@ vendor/bin/phpunit -c dev/tests/unit/phpunit.xml.dist --coverage-html coverage/
 - Use `@dataProvider` for testing multiple input/output combinations
 - `@magentoDbIsolation enabled` is important for integration tests that write to the DB — without it, test data persists between tests
 - Never use `ObjectManager::getInstance()` in unit tests — instantiate directly with mocks
+- `@magentoConfigFixture` is in-memory only — for code that writes config, write through `WriterInterface`, `reinit()` the config, and assert the effective value through `ScopeConfigInterface`, including an unaffected scope as a control
 - For integration tests, always use `Bootstrap::getObjectManager()->get()` not `create()` for services (singletons)
 - Never test private methods directly via Reflection — test them indirectly through the public methods that call them. If a private method is complex enough to need direct testing, it is a signal to extract it into a separate, testable class
 - Integration tests that need test data must use `@magentoDataFixture` annotations pointing to fixture PHP files — do not create or save entities inline inside test methods. Use fixture files to keep tests isolated and reusable. The `@magentoDbIsolation enabled` annotation wraps each test in a transaction that rolls back automatically.
