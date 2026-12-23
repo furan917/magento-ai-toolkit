@@ -149,7 +149,7 @@ A throw inside `execute()` causes Magento to mark the schedule row `error` and r
 | `history_cleanup_every` | 10 | How often the cleanup task runs | Rarely changed |
 | `history_success_lifetime` | 60 | How long `success` rows stay in `cron_schedule` | Lower to 30 if the table grows fast |
 | `history_failure_lifetime` | 600 | How long `error` / `missed` rows stay | Keep high (10 h+) for forensics |
-| `use_separate_process` | 0 | Spawn a dedicated PHP process per job in the group | Set 1 for memory-heavy jobs that leak; isolates them from sibling jobs |
+| `use_separate_process` | 0 | Run the whole group in a dedicated background PHP process (`cron:run --group=<id> --bootstrap=standaloneProcessStarted=1`) instead of inside the dispatcher | Set 1 for memory-heavy or long groups; isolates them from other groups. Core sets it for `index` and `consumers` |
 
 ### Built-in groups and what lives in them
 
@@ -169,17 +169,24 @@ Magento doesn't run itself. Something has to call `bin/magento cron:run` every m
 ### On-prem: `bin/magento cron:install`
 
 ```bash
-# Adds three lines to the user's OS crontab (one per group bucket)
+# Adds one entry to the crontab of the user running the command
 bin/magento cron:install
 
-# Removes them
+# Removes it
 bin/magento cron:remove
 
-# What it adds (verify with `crontab -l`):
-# * * * * * /usr/bin/php /var/www/html/bin/magento cron:run 2>&1 | grep -v "Ran jobs by schedule" >> /var/www/html/var/log/magento.cron.log
-# * * * * * /usr/bin/php /var/www/html/update/cron.php >> /var/www/html/var/log/update.cron.log
-# * * * * * /usr/bin/php /var/www/html/bin/magento setup:cron:run >> /var/www/html/var/log/setup.cron.log
+# What it adds (verify with `crontab -l`). The PHP path is the binary that ran
+# cron:install, and the block is fenced with
+# "#~ MAGENTO START <hash>" / "#~ MAGENTO END <hash>" markers.
+# 2.4.8+:
+# * * * * * /usr/bin/php /var/www/html/bin/magento cron:run >> /var/www/html/var/log/magento.cron.log 2>&1
+# 2.4.0 – 2.4.7:
+# * * * * * /usr/bin/php /var/www/html/bin/magento cron:run | grep -v "Ran jobs by schedule" >> /var/www/html/var/log/magento.cron.log
 ```
+
+Magento 2.3 and earlier also added `update/cron.php` and `setup:cron:run` lines for the Web Setup Wizard, which 2.4 removed. Don't add them on 2.4.
+
+Run `cron:install` as the user that owns the Magento files (the web server / deploy user), with the PHP binary that the site uses. Installing it as `root` or with a different PHP version is a common cause of permission errors and silently failing ticks. The command refuses to add a second block unless you pass `--force`.
 
 The system crontab is what makes cron run every minute. Without it, `cron_schedule` rows pile up as `pending` and then flip to `missed` when `schedule_lifetime` expires.
 
@@ -194,9 +201,25 @@ bin/magento cron:run --group=index
 bin/magento cron:run --group=default
 bin/magento cron:run --group=consumers
 
-# Keep the dispatcher quiet in logs
-bin/magento cron:run --group=default --bootstrap=standaloneProcessStarted=1
+# Run a use_separate_process=1 group in the foreground so errors print to the terminal
+bin/magento cron:run --group=index --bootstrap=standaloneProcessStarted=1
 ```
+
+`--bootstrap=standaloneProcessStarted=1` is the flag the dispatcher passes to the child process it spawns for groups with `use_separate_process=1`. Passing it yourself makes such a group run in the current process instead of a detached background child, which is useful for triage. It is not a job selector and it does not bypass the schedule: only due `pending` rows in the group run. For `default` (which core ships with `use_separate_process=0`) it changes nothing.
+
+Core `bin/magento` has no command to run one named job on demand. n98-magerun2's `sys:cron:run <job_code>` does this; check what the handler will process before running it on production, because selecting the job does not limit the batch it picks up.
+
+### `cron/enabled` in `env.php`
+
+Since 2.3.0, `cron:run` checks the deployment config value `cron/enabled` (default `1`). When it is `0`, every tick prints `Cron is disabled. Jobs were not run.` and exits successfully, so the OS crontab looks healthy while nothing is dispatched. This is set in `app/etc/env.php`, not in admin configuration:
+
+```php
+'cron' => [
+    'enabled' => 0,
+],
+```
+
+Staging or local copies of production often have this set on purpose. Check it before reinstalling the crontab.
 
 ### Adobe Commerce Cloud — A Two-File Model
 
@@ -392,6 +415,8 @@ Cron's row-level lock means it's *technically* safe to run on every node, but yo
 | Symptom | Likely cause | Fix |
 |---------|--------------|-----|
 | `cron_schedule` empty | Dispatcher never ran — OS cron not installed, or `MAGE_MODE=production` writeable check is failing | `bin/magento cron:install`; check `crontab -l`; check `var/log/cron.log` |
+| Crontab fires every minute but no rows are created or run; `magento.cron.log` says `Cron is disabled. Jobs were not run.` | `'cron' => ['enabled' => 0]` in `app/etc/env.php` | Remove it or set it to `1` where cron should run. Don't reinstall the crontab |
+| One custom job never appears in `cron_schedule` | Module disabled, `crontab.xml` in the wrong place/group, or a `<config_path>` that resolves to an empty schedule | Check in order: registration (`module:status`, `crontab.xml` group id), scheduling (`SELECT ... WHERE job_code='X'` — are `pending` rows generated?), execution (`executed_at`/`finished_at` and `messages`) |
 | Rows pile up as `pending` then flip to `missed` | `bin/magento cron:run` is not being called every minute | Confirm system cron tick: `grep CRON /var/log/syslog` (or systemd `journalctl -u cron`) |
 | One job is always `error` | Handler is throwing | `SELECT messages FROM cron_schedule WHERE job_code='X' ORDER BY scheduled_at DESC LIMIT 5;` then fix the handler |
 | Most jobs `missed`, one node | OS cron is ticking but `bin/magento cron:run` is taking >1 minute and overlapping with itself | Profile the long job; move it to a group with longer `schedule_lifetime` and `use_separate_process=1` |
@@ -399,7 +424,8 @@ Cron's row-level lock means it's *technically* safe to run on every node, but yo
 | Queue not draining despite `cron_consumers_runner: cron_run: true` | The `consumers` cron group itself isn't being dispatched | Check `cron_schedule` for `job_code='consumers_runner'`; ensure no `--group=default` exclusivity in the OS crontab |
 | Adobe Commerce Cloud — cron jobs not running | Editing the host crontab instead of `.magento.app.yaml` | On Cloud: only `crons:` in `.magento.app.yaml`. `cron:install` is a no-op |
 | Two nodes both running cron | Both have OS crontab installed | Pick one node; use hostname guard or remove crontab on the others |
-| Job runs but log says nothing | `bin/magento cron:run` swallows successful job output unless verbose | Add explicit `$logger->info()` in handler; or run with `--bootstrap=standaloneProcessStarted=1` |
+| Job runs but log says nothing | `bin/magento cron:run` does not print handler output; groups with `use_separate_process=1` also run in a detached child | Add explicit `$logger->info()` in handler; to see output for such a group, run it in the foreground with `--bootstrap=standaloneProcessStarted=1` |
+| A module's import/export queue isn't draining even though consumers run | The module keeps its own queue in a DB table and drains it from a cron job, not through `queue_message` / AMQP | Find the job that processes the table in the module's `crontab.xml` and check its `cron_schedule` rows. Starting consumers won't help |
 | `setup:upgrade` fails after adding `crontab.xml` | Schema cache stale | `bin/magento cache:clean config`; re-run `setup:upgrade` |
 
 ---
@@ -455,8 +481,11 @@ bin/magento cron:run --group=default
 bin/magento cron:run --group=index
 bin/magento cron:run --group=consumers
 
-# 2.4.7+ — run a single named job once, ignoring schedule
-bin/magento cron:run --group=default --bootstrap=standaloneProcessStarted=1
+# Run a use_separate_process=1 group in the foreground (not a job selector)
+bin/magento cron:run --group=index --bootstrap=standaloneProcessStarted=1
+
+# Run one named job now — requires n98-magerun2, not part of core
+n98-magerun2 sys:cron:run <job_code>
 
 # Reset stuck running rows (older Magento versions)
 mysql -e "UPDATE cron_schedule SET status='error',
@@ -494,5 +523,7 @@ app/code/Vendor/Module/
 - **Never use `ObjectManager::getInstance()` in cron handlers** — handlers are constructed via DI; inject what you need.
 - **Per-job exceptions don't break the dispatcher** — Magento marks the row `error` and moves on. Don't add try/catch that swallows errors silently; let them surface in `cron_schedule.messages`.
 - **`schedule_lifetime` must be ≥ the job's actual runtime** — a 20-minute reindex in a group with `schedule_lifetime=15` will get marked `missed` while still running.
+- **Check `cron/enabled` in `env.php` before touching the crontab** — `'cron' => ['enabled' => 0]` makes every tick exit with `Cron is disabled. Jobs were not run.`
+- **Don't present `--bootstrap=standaloneProcessStarted=1` as a way to run one job** — it only forces a `use_separate_process` group to run in the current process. Core has no single-job runner; n98-magerun2 `sys:cron:run <job_code>` is the usual tool.
 - **Adobe Commerce Cloud users should not run `bin/magento cron:install`** — it's a no-op there. Edit `.magento.app.yaml crons:` instead.
 - **Default `<schedule>` to literal cron syntax unless admins genuinely need to retune without a deploy** — `<config_path>` is more flexible but adds two more files (system.xml + config.xml).
