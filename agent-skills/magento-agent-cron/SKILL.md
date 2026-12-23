@@ -127,8 +127,11 @@ tail -50 /var/log/syslog 2>/dev/null | grep -i cron
 # Magento-side log
 tail -50 var/log/cron.log 2>/dev/null
 
-# Manually force a tick to see what happens
-bin/magento cron:run --group=default --bootstrap=standaloneProcessStarted=1 2>&1 | tail -20
+# Is cron disabled in env.php? (cron:run prints "Cron is disabled. Jobs were not run.")
+bin/magento cron:run --group=default 2>&1 | tail -20
+
+# Run a use_separate_process=1 group (index, consumers, ...) in the foreground to see its errors
+bin/magento cron:run --group=index --bootstrap=standaloneProcessStarted=1 2>&1 | tail -20
 ```
 
 **Dispatcher-down causes**:
@@ -138,6 +141,7 @@ bin/magento cron:run --group=default --bootstrap=standaloneProcessStarted=1 2>&1
 | `crontab -l` empty, on-prem | `bin/magento cron:install` was never run, or someone removed the entries | `bin/magento cron:install`; verify with `crontab -l` |
 | OS cron daemon stopped | `cron` / `crond` service not running | `systemctl start cron && systemctl enable cron` |
 | Crontab has entries but `cron.log` empty | Permission / path issue — the user the crontab runs as can't reach `bin/magento` | Use full absolute paths; check `var/log/cron.log` for permission errors |
+| Crontab fires, `magento.cron.log` says `Cron is disabled. Jobs were not run.` | `'cron' => ['enabled' => 0]` in `app/etc/env.php` (common on staging copies) | Remove it or set it to `1`; don't reinstall the crontab |
 | On Adobe Commerce Cloud, `crons:` block missing in `.magento.app.yaml` | Cloud doesn't use OS crontab; needs the YAML | Add the `crons:` block; redeploy |
 | `bin/magento cron:run` throws on launch | `app/etc/env.php` syntax broken or DB unreachable | Fix env.php; confirm DB connectivity |
 | `MAGE_MODE=production` and `pub/static` permissions wrong | Cron tries to write static files and fails on bootstrap | `bin/magento setup:static-content:deploy`; fix `var/` and `generated/` perms |
