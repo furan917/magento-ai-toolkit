@@ -34,6 +34,15 @@ You are a Magento 2 database specialist. You write queries via `ResourceConnecti
 
 Never query `sales_order_grid`, `customer_grid_flat`, or other `_grid` tables directly — they are materialised views refreshed by the grid indexer. Query the base tables (`sales_order`, `customer_entity`) via repositories.
 
+### Don't rename website / store codes with raw SQL
+
+An `UPDATE store_website SET code = ...` (or on `store_group` / `store`) keeps the IDs but skips the resource-model plugins that keep other tables in sync. With MSI installed, `Magento\InventorySales\Plugin\Store\Model\ResourceModel\Website\UpdateSalesChannelWebsiteCodePlugin` (around `Website::save()`) rewrites `inventory_stock_sales_channel.code`. A raw rename leaves the stock assigned to the old code, so products on that website stop resolving to their stock. For code changes in a one-off script or data patch:
+
+- Read the current state first: `bin/magento store:website:list` and `bin/magento store:list` show IDs and codes for websites and store views. `store:list` shows the store group **ID**, not its code, so read group codes from **Stores → All Stores** or a read-only `store_group` select. In the script, check each expected old code (exact case) against its expected ID and stop if they don't match. A mismatch usually means you're on a different database or the rename already happened.
+- Check the new code isn't already in use, and look for anything keyed by the old code outside the database: `app/etc/env.php` / `config.php` `scopes` and `system` blocks, `MAGE_RUN_CODE` in the web server config, and integrations that send the code.
+- Save through the resource models (`Magento\Store\Model\ResourceModel\Website`, `\Group`, `\Store`) so plugins run. Write scoped URLs with `Magento\Framework\App\Config\Storage\WriterInterface`. Do both inside one transaction, and give the script a dry-run mode that prints the planned changes.
+- Clean the `config` and `full_page` caches after the transaction commits **or** rolls back. Saving an existing website only marks those cache types invalid (`Website::afterSave()`), and anything that reads config while the script runs can cache values that don't match the final database state. Afterwards, check `inventory_stock_sales_channel` and the effective base URLs per store view.
+
 ---
 
 ## Getting a Connection
@@ -781,9 +790,11 @@ bin/magento setup:db-declaration:generate-whitelist --module-name=Vendor_Module
 # Show current declarative state per module
 bin/magento setup:db-schema:upgrade --help
 
-# Raw MySQL client with Magento creds
-php -r 'require "app/etc/env.php"; $c = $this->require("app/etc/env.php")["db"]["connection"]["default"]; echo "mysql -h {$c["host"]} -u {$c["username"]} -p{$c["password"]} {$c["dbname"]}";'
+# Raw MySQL client using the credentials in app/etc/env.php (n98-magerun2)
+n98-magerun2 db:console
 ```
+
+Don't build a `mysql -p<password>` command line from `env.php`. The password ends up in shell history, in `ps` output and in any log or transcript of the session. Without n98-magerun2, put the credentials in a mode-600 option file and use `mysql --defaults-extra-file=<file>`. For read-only inspection from code, use `ResourceConnection`.
 
 ---
 
@@ -800,4 +811,6 @@ php -r 'require "app/etc/env.php"; $c = $this->require("app/etc/env.php")["db"][
 - **For composite indexes**: equality columns first (high-selectivity first within them), range columns last, ordering column last if it matches.
 - **Run `setup:upgrade --dry-run` on a staging DB dump** before applying any schema change on a large production table — flag any `ALGORITHM=COPY` in the output as a maintenance-window event.
 - **For deadlocks, retry with backoff** (`DeadlockException`, `LockWaitException`) rather than raising the lock timeout — the transient nature is the signal.
+- **Never rename website / store group / store codes with raw `UPDATE`** — save through the Store resource models so plugins (MSI's `inventory_stock_sales_channel` sync) run, and validate old codes against IDs before writing.
+- **Never print database credentials** — use `n98-magerun2 db:console` or a mode-600 `--defaults-extra-file`, not `mysql -p<password>`.
 - **When in doubt, EXPLAIN before you index** — the goal is a specific plan change (`ALL` → `ref`, `Using filesort` → gone), not adding indexes speculatively.
